@@ -1,0 +1,3124 @@
+openapi: 3.0.3
+info:
+  title: Sun OTA Partner API
+  version: 2.0.0
+  x-api-version: "2.0"
+  x-summary: RESTful API for OTA partners to search, book, and manage travel products on the Sun platform.
+  description: |
+    The **Sun OTA Partner API** enables Online Travel Agency (OTA) partners to integrate
+    with the Sun platform and distribute its full product catalogue: hotels, flights,
+    Sun World attraction tickets, combo packages, and product posts (vouchers).
+
+  contact:
+    name: Sun Platform — Tech Team
+    email: ota-integration@sunplatform.example
+  license:
+    name: Proprietary — Sun Group
+  x-logo:
+    url: https://sunplatform.example/logo.svg
+
+x-octo-compatibility:
+  standard: OCTO 1.0 (Open Connectivity for Tours, Activities and Attractions)
+  specUrl: https://docs.octo.travel/
+  referenceImplementation: https://klook.gitbook.io/openapi
+  bookingLifecycleMapping:
+    PENDING: ON_HOLD
+    ON_HOLD: ON_HOLD
+    CONFIRMED: CONFIRMED
+    CANCELLED: CANCELLED
+    EXPIRED: (TTL expired)
+    REDEEMED: (consumed)
+    REJECTED: CANCELLED
+  fieldMapping:
+    resellerReference: partnerOrderRef
+    uuid: Idempotency-Key (HTTP header)
+    cancellation.refund: cancelPreview.refundAmount
+    utcCreatedAt: audit.createdAt
+    utcUpdatedAt: audit.updatedAt
+    utcExpiresAt: expireAt
+  notes: |
+    Sun OTA implements the OCTO booking lifecycle using HTTP-standard headers
+    (`Idempotency-Key`, `ETag`, `If-Match`) rather than OCTO's body-field
+    approach. This is forward-compatible: a partner already integrated with
+    Klook can reuse most integration code with only minor renaming.
+
+x-agoda-compatibility:
+  reference: Agoda Demand API
+  docsUrl: https://developer.agoda.com/demand/docs/getting-started
+  endpointMapping:
+    POST /search: POST /hotels/search
+    POST /precheck: POST /{type}/confirm-price
+    POST /book: POST /{type}/book + POST /{type}/confirm
+    POST /cancel: GET /bookings/{id}/cancel-preview
+    POST /confirmCancel: POST /{type}/cancel
+    GET /bookingList: GET /bookings
+  errorCodeMapping:
+    501: PRICE_CHANGED
+    502: HOTEL_UNAVAILABLE
+    503: ROOM_UNAVAILABLE
+    504: UPSTREAM_ERROR
+  fieldMapping:
+    tag: partnerOrderRef
+    siteId: saleContext.channel
+    bookingId: id / orderCode
+    totalPrice: totalPayment.amount (minor units)
+  lifecycleDifference: |
+    Agoda auto-confirms bookings on POST /book (single step).
+    Sun OTA follows OCTO-style two-step lifecycle (book → confirm).
+    Book creates reservation in ON_HOLD, confirm finalizes to CONFIRMED.
+    Partners migrating from Agoda can call book → confirm back-to-back.
+  cancellationPattern: |
+    Both Agoda and Sun OTA enforce preview-before-cancel:
+      Agoda: POST /cancel (preview) → POST /confirmCancel (execute)
+      Sun OTA: GET /bookings/{id}/cancel-preview → POST /{type}/cancel
+
+x-transport-security: |
+  All API traffic MUST use HTTPS with TLS 1.2 or higher. HTTP requests are
+  rejected with 301 redirect. Partners MUST NOT downgrade to TLS 1.0/1.1.
+  Cipher suites: AES-256-GCM, CHACHA20-POLY1305 preferred.
+
+x-timeout-sla: |
+  Recommended client-side connection timeouts per endpoint category:
+    - Search endpoints:         30 seconds
+    - Confirm-price endpoints:  30 seconds
+    - Book endpoints:            60 seconds
+    - Confirm endpoints:        120 seconds
+    - Cancel endpoints:         120 seconds
+    - Master data / GET:        15 seconds
+  If no response is received within the timeout, check booking status via
+  GET /bookings before retrying to avoid duplicate bookings.
+
+x-compression: |
+  The API supports gzip and deflate content encoding. Partners SHOULD send
+  `Accept-Encoding: gzip` to reduce bandwidth. Responses include
+  `Content-Encoding` header when compression is applied.
+
+servers:
+  - url: https://api-sit.sunplatform.example/api/v2
+    description: SIT (Integration Testing)
+
+tags:
+  - name: Auth
+    description: |
+      Obtain and validate access tokens via OAuth 2.0 Client Credentials flow.
+  - name: Master Data
+    description: |
+      Reference data lookups — destinations, airports, currencies, amenities, fare families,
+      cancellation reasons, and categories. Responses are cacheable with `Cache-Control` and `ETag`.
+  - name: Products
+    description: |
+      Retrieve product catalogue information: hotel details, room types, rate plans,
+      cancellation policies, ticket variants, product post details, and product variants.
+  - name: Availability
+    description: |
+      Search for available products and check pricing. Covers hotel search, flight search,
+      ticket search, combo search, cross-product search, and product post listings.
+  - name: Pricing
+    description: |
+      Confirm and lock in prices before booking. Returns a `quoteId` with a TTL
+      (~15 minutes) required to create a booking.
+  - name: Bookings
+    description: |
+      Create, query, and manage bookings for all product types.
+      Flow: **Book → Confirm** (OCTO-standard two-step). Cancel via **POST /{type}/cancel**
+      (ON_HOLD → RELEASED, no fee; CONFIRMED → CANCELLED, fee may apply).
+      Query via **GET /bookings** (OCTO: `GET /bookings`, Agoda: `GET /bookingList`).
+  - name: Vouchers
+    description: |
+      List and download vouchers, e-tickets, and booking confirmations for confirmed bookings.
+  - name: Webhooks
+    description: |
+      Register callback URLs to receive real-time booking status notifications.
+      Deliveries are signed with HMAC-SHA256 and include replay protection.
+  - name: Operations
+    description: Health-check and operational endpoints. No authentication required.
+security:
+  - bearerAuth: []
+
+paths:
+
+  # ============================== AUTH ====================================
+  /auth/token:
+    post:
+      tags: [Auth]
+      summary: Obtain access token
+      description: |
+        Issue an access token via OAuth 2.0 Client Credentials grant. Token TTL is
+        approximately 3600 seconds. No Idempotency-Key required.
+      security: []
+      operationId: getAccessToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TokenRequest' }
+            examples:
+              default:
+                value:
+                  clientId: ota-partner-abc
+                  clientSecret: s3cr3t-provided-by-sgr
+                  grantType: client_credentials
+      responses:
+        '200':
+          description: Token issued successfully
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+            X-Trace-Id: { $ref: '#/components/headers/XTraceId' }
+            X-Api-Version: { $ref: '#/components/headers/XApiVersion' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/TokenData' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+              examples:
+                default:
+                  value:
+                    data:
+                      accessToken: eyJhbGciOiJSUzI1NiIsImtpZCI6Ii4uLiJ9...
+                      tokenType: Bearer
+                      expiresIn: 3600
+                      scope: ota.read ota.book
+                    meta:
+                      apiVersion: '2.0'
+                      requestId: a1b2c3d4-...
+                      traceId: '4bf92f3577b34da6a3ce929d0e0e4736'
+                      timestamp: '2026-05-25T08:00:00Z'
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /auth/introspect:
+    post:
+      tags: [Auth]
+      summary: Introspect access token
+      operationId: introspectToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        '200':
+          description: Introspection result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/IntrospectData' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ============================== MasterData ================================
+  /master-data/hotels/amenities:
+    get:
+      tags: [Master Data]
+      operationId: listHotelAmenities
+      summary: List hotel amenities
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: Amenity reference list
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-Api-Version:
+              $ref: '#/components/headers/XApiVersion'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedItemsEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        properties:
+                          items:
+                            items:
+                              $ref: '#/components/schemas/MasterDataItem'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /master-data/hotels/cancellation-policies:
+    get:
+      tags: [Master Data]
+      operationId: listHotelCancellationPolicies
+      summary: List hotel cancellation policy templates
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: Cancellation policy reference list
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-Api-Version:
+              $ref: '#/components/headers/XApiVersion'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedItemsEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /master-data/flights/fare-families:
+    get:
+      tags: [Master Data]
+      operationId: listFareFamilies
+      summary: List flight fare families
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: Fare family reference list
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-Api-Version:
+              $ref: '#/components/headers/XApiVersion'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedItemsEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /master-data/flights/rbds:
+    get:
+      tags: [Master Data]
+      operationId: listFlightRbds
+      summary: List flight booking classes (RBD)
+      description: Reservation Booking Designator codes mapped to fare families.
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: RBD reference list
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+            X-Api-Version: { $ref: '#/components/headers/XApiVersion' }
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RbdListEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /master-data/product-posts/categories:
+    get:
+      tags: [Master Data]
+      operationId: listProductPostCategories
+      summary: List product post categories
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: Category reference list
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-Api-Version:
+              $ref: '#/components/headers/XApiVersion'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedItemsEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /master-data/product-posts/filter-tags:
+    get:
+      tags: [Master Data]
+      operationId: listProductPostFilterTags
+      summary: List product-post filter tags
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: Filter tag reference list
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-Api-Version:
+              $ref: '#/components/headers/XApiVersion'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedItemsEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /master-data/locations:
+    get:
+      tags: [Master Data]
+      operationId: listLocations
+      summary: List destinations / locations
+      description: Search destinations for hotel and ticket search.
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - $ref: '#/components/parameters/Keyword'
+      responses:
+        '200':
+          description: Location reference list
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+            X-Api-Version: { $ref: '#/components/headers/XApiVersion' }
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocationListEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /master-data/airports:
+    get:
+      tags: [Master Data]
+      operationId: listAirports
+      summary: List airports (IATA codes)
+      description: Airport reference for flight search autocomplete.
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - $ref: '#/components/parameters/Keyword'
+      responses:
+        '200':
+          description: Airport reference list
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+            X-Api-Version: { $ref: '#/components/headers/XApiVersion' }
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AirportListEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /master-data/currencies:
+    get:
+      tags: [Master Data]
+      operationId: listCurrencies
+      summary: List supported currencies (ISO 4217)
+      description: Currency codes and minor-unit rules for Money objects.
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: Currency reference list
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+            X-Api-Version: { $ref: '#/components/headers/XApiVersion' }
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrencyListEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /master-data/bookings/cancellation-reasons:
+    get:
+      tags: [Master Data]
+      operationId: listCancellationReasons
+      summary: List cancellation reason codes
+      description: |
+        Code → label mapping for `POST /{type}/cancel` request body `reasonCode`.
+        Replaces legacy cancellation-reason master data from v1.
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: Cancellation reason reference list
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+            X-Api-Version: { $ref: '#/components/headers/XApiVersion' }
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CodeNameListEnvelope'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ============================== HOTELS ==================================
+  /hotels/availability:
+    post:
+      tags: [Availability]
+      summary: Search available hotels
+      description: Search for hotels with room availability and pricing for the given stay criteria based on OTA standards.
+      operationId: searchHotelsAvailability
+      parameters:
+        - $ref: '#/components/parameters/Currency'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - $ref: '#/components/parameters/TraceParent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HotelAvailabilityRequest' }
+            examples:
+              default:
+                summary: Standard search example with child ages
+                value: { stayDates: { checkin: '2026-07-01', checkout: '2026-07-03' }, roomRequests: [{ roomCount: 1, guestCounts: [{ ageQualifyingCode: 'ADT', count: 2 }, { ageQualifyingCode: 'CHD', count: 1, ages: [7] }] }], searchCriteria: { airportCode: 'DAD', ratePlanCodes: ['BAR'] } }
+      responses:
+        '200':
+          description: Paginated list of available hotels with pricing
+          headers:
+            X-Trace-Id: { $ref: '#/components/headers/XTraceId' }
+            X-RateLimit-Remaining: { $ref: '#/components/headers/XRateLimitRemaining' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HotelSearchResponseEnvelope' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '504': { $ref: '#/components/responses/UpstreamTimeout' }
+
+  /hotels/{id}:
+    get:
+      tags: [Products]
+      summary: Get hotel
+      description: |
+        Retrieve full descriptive information for a specific hotel.
+      operationId: getHotelDetail
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: languageCode, in: query, schema: { type: string, default: vi } }
+      responses:
+        '200':
+          description: Hotel detail
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            Cache-Control: { $ref: '#/components/headers/CacheControlPrivate' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/HotelDetail' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /hotels/confirm-price:
+    post:
+      tags: [Pricing]
+      summary: Confirm hotel price
+      description: |
+        Lock in a price quote for the selected hotel option. Returns a `quoteId`
+        (TTL ~15 minutes) to use in `POST /hotels/book`. No Idempotency-Key required.
+      operationId: confirmHotelPrice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HotelConfirmPriceRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/Quote' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /hotels/book:
+    post:
+      tags: [Bookings]
+      summary: Book hotel
+      description: |
+        **Idempotency-Key required.** Creates a new booking in `ON_HOLD` status (TTL ~30 min).
+        Replaying the same key returns the original response. Same key with a different body
+        returns `409 IDEMPOTENCY_KEY_CONFLICT`.
+      operationId: bookHotel
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HotelOrderRequest' }
+      responses:
+        '201': { $ref: '#/components/responses/OrderCreated' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /hotels/confirm:
+    post:
+      tags: [Bookings]
+      summary: Confirm hotel booking
+      description: |
+        **Idempotency-Key required. If-Match recommended.** Transition booking
+        `ON_HOLD → CONFIRMED`. Commits the booking to the property management system.
+      operationId: confirmHotelBooking
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      requestBody: { $ref: '#/components/requestBodies/BookingIdBody' }
+      responses:
+        '200': { $ref: '#/components/responses/Order' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '504': { $ref: '#/components/responses/UpstreamTimeout' }
+
+  /hotels/cancel:
+    post:
+      tags: [Bookings]
+      summary: Cancel hotel booking
+      description: |
+        Cancel a booking in `ON_HOLD` status (result: `RELEASED`, no fee) or `CONFIRMED`
+        status (result: `CANCELLED`, cancellation fee may apply).
+        Always call `GET /bookings/{id}/cancel-preview` first.
+      operationId: cancelHotelBooking
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      requestBody: { $ref: '#/components/requestBodies/CancelBody' }
+      responses:
+        '200': { $ref: '#/components/responses/Order' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /hotels/{id}/rooms:
+    get:
+      tags: [Products]
+      summary: List hotel room types
+      description: |
+        Returns the list of room types (catalog only, without pricing). For rooms
+        with pricing, use `POST /hotels/search`.
+      operationId: getHotelRooms
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: List of room types
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/RoomType' } }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /hotels/{id}/rate-plans:
+    get:
+      tags: [Products]
+      summary: List hotel rate plans
+      description: |
+        Retrieve all rate plans configured for a specific hotel.
+      operationId: getHotelRatePlans
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: List of rate plans
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/RatePlan' } }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /hotels/{id}/cancellation-policies:
+    get:
+      tags: [Products]
+      summary: Get hotel cancellation policies
+      description: |
+        Retrieve cancellation policies for a specific hotel, optionally filtered by rate plan.
+      operationId: getHotelCancellationPolicies
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: ratePlanId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: List of cancellation policies
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/CancelPolicy' } }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ============================== FLIGHTS =================================
+  /flights/availability:
+    post:
+      tags: [Availability]
+      summary: Availability flights
+      description: |
+        Search for available flights with pricing.
+      operationId: availabilityFlights
+      parameters:
+        - $ref: '#/components/parameters/Currency'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FlightAvailabilityRequest' }
+      responses:
+        '200':
+          description: Paginated list of available flights
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FlightSearchResponseEnvelope' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /flights/{sessionId}:
+    get:
+      tags: [Products]
+      summary: Get flight
+      description: |
+        Retrieve detailed itinerary for a flight search result.
+      operationId: getFlightDetail
+      parameters:
+        - { name: sessionId, in: path, required: true, schema: { type: string } }
+        - $ref: '#/components/parameters/Currency'
+      responses:
+        '200':
+          description: Flight itinerary detail
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/FlightDetail' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /flights/confirm-price:
+    post:
+      tags: [Pricing]
+      summary: Confirm flight price
+      description: |
+        Lock in a flight price quote. Returns a `quoteId` (TTL ~15 min).
+      operationId: confirmFlightPrice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sessionId, itineraryId]
+              properties:
+                sessionId: { type: string }
+                itineraryId: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Quote' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /flights/book:
+    post:
+      tags: [Bookings]
+      summary: Book flight
+      description: |
+        **Idempotency-Key required.** Creates a new flight booking in `ON_HOLD` status (TTL ~30 min).
+      operationId: bookFlight
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FlightOrderRequest' }
+      responses:
+        '201': { $ref: '#/components/responses/OrderCreated' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /flights/confirm:
+    post:
+      tags: [Bookings]
+      summary: Confirm flight booking
+      description: |
+        **Idempotency-Key required.** Transition booking `ON_HOLD → CONFIRMED`. Commits the booking to the GDS.
+      operationId: confirmFlightBooking
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      requestBody: { $ref: '#/components/requestBodies/BookingIdBody' }
+      responses:
+        '200': { $ref: '#/components/responses/Order' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '504': { $ref: '#/components/responses/UpstreamTimeout' }
+
+  /flights/cancel:
+    post:
+      tags: [Bookings]
+      summary: Cancel flight booking
+      description: |
+        Cancel a flight booking. Preview fee first via `GET /bookings/{id}/cancel-preview`.
+      operationId: cancelFlightBooking
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      requestBody: { $ref: '#/components/requestBodies/CancelBody' }
+      responses:
+        '200': { $ref: '#/components/responses/Order' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  # ============================== TICKETS =================================
+  /tickets/availability:
+    get:
+      tags: [Availability]
+      summary: Availability Sun World tickets
+      description: |
+        Search for available Sun World attraction tickets.
+      operationId: availabilitySunWorldTickets
+      parameters:
+        - { name: usageDate, in: query, required: true, schema: { type: string, format: date } }
+        - { name: sunWorldTicketIds, in: query, schema: { type: array, items: { type: string, format: uuid } }, style: form, explode: true }
+        - { name: airportCode, in: query, schema: { type: string } }
+        - { name: siteCode, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Currency'
+      responses:
+        '200':
+          description: List of available Sun World tickets
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TicketAvailabilityResponseEnvelope' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /tickets/confirm-price:
+    post:
+      tags: [Pricing]
+      summary: Confirm ticket price
+      description: |
+        Lock in a ticket price quote. Returns a `quoteId` (TTL ~15 min).
+      operationId: confirmTicketPrice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [usageDate, items]
+              properties:
+                usageDate: { type: string, format: date }
+                items:
+                  type: array
+                  items:
+                    type: object
+                    required: [sunWorldTicketId, quantity]
+                    properties:
+                      sunWorldTicketId: { type: string, format: uuid }
+                      quantity: { type: integer, minimum: 1 }
+      responses:
+        '200': { $ref: '#/components/responses/Quote' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tickets/book:
+    post:
+      tags: [Bookings]
+      summary: Book ticket
+      description: |
+        **Idempotency-Key required.** Creates a new ticket booking in `ON_HOLD` status (TTL ~30 min).
+      operationId: bookTicket
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TicketOrderRequest' }
+      responses:
+        '201': { $ref: '#/components/responses/OrderCreated' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tickets/confirm:
+    post:
+      tags: [Bookings]
+      summary: Confirm ticket booking
+      description: |
+        **Idempotency-Key required.** Transition booking `ON_HOLD → CONFIRMED`.
+      operationId: confirmTicketBooking
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      requestBody: { $ref: '#/components/requestBodies/BookingIdBody' }
+      responses:
+        '200': { $ref: '#/components/responses/Order' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+
+  /tickets/cancel:
+    post:
+      tags: [Bookings]
+      summary: Cancel ticket booking
+      description: |
+        Cancel a ticket booking. Preview fee first via `GET /bookings/{id}/cancel-preview`.
+      operationId: cancelTicketBooking
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      requestBody: { $ref: '#/components/requestBodies/CancelBody' }
+      responses:
+        '200': { $ref: '#/components/responses/Order' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /tickets/{id}/variants:
+    get:
+      tags: [Products]
+      summary: List ticket variants
+      description: |
+        Returns the list of variants (e.g. adult/child, peak/off-peak) for a Sun World
+        ticket SKU. Select a variant ID to use in `confirm-price`.
+      operationId: getTicketVariants
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: List of ticket variants
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/ProductVariant' } }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ============================== COMBOS ==================================
+  /combos/availability:
+    post:
+      tags: [Availability]
+      summary: Availability combo packages
+      description: |
+        Search for combo packages (flight + hotel + ticket).
+      operationId: availabilityCombos
+      parameters:
+        - $ref: '#/components/parameters/Currency'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ComboAvailabilityRequest' }
+      responses:
+        '200':
+          description: List of available combo packages
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ComboAvailabilityResponseEnvelope' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+
+  /combos/{sessionId}:
+    post:
+      tags: [Products]
+      summary: Get combo
+      description: |
+        Retrieve detailed breakdown of a combo package (flight + hotel + ticket components).
+      operationId: getComboDetail
+      parameters:
+        - { name: sessionId, in: path, required: true, schema: { type: string } }
+        - $ref: '#/components/parameters/Currency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sessionId, hotelId]
+              properties:
+                sessionId: { type: string }
+                hotelId: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Combo package detail
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/ComboDetail' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /combos/confirm-price:
+    post:
+      tags: [Pricing]
+      summary: Confirm combo price
+      description: |
+        Lock in a combo price quote. Returns a `quoteId` (TTL ~15 min).
+      operationId: confirmComboPrice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ComboConfirmPriceRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/Quote' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /combos/book:
+    post:
+      tags: [Bookings]
+      summary: Book combo
+      description: |
+        **Idempotency-Key required.** Creates a new combo booking in `ON_HOLD` status (TTL ~30 min).
+      operationId: bookCombo
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ComboOrderRequest' }
+      responses:
+        '201': { $ref: '#/components/responses/OrderCreated' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /combos/confirm:
+    post:
+      tags: [Bookings]
+      summary: Confirm combo booking
+      description: |
+        **Idempotency-Key required.** Transition booking `ON_HOLD → CONFIRMED`.
+      operationId: confirmComboBooking
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      requestBody: { $ref: '#/components/requestBodies/BookingIdBody' }
+      responses:
+        '200': { $ref: '#/components/responses/Order' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+
+  /combos/cancel:
+    post:
+      tags: [Bookings]
+      summary: Cancel combo booking
+      description: |
+        Cancel a combo booking. Preview fee first via `GET /bookings/{id}/cancel-preview`.
+      operationId: cancelComboBooking
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      requestBody: { $ref: '#/components/requestBodies/CancelBody' }
+      responses:
+        '200': { $ref: '#/components/responses/Order' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ============================== PRODUCT POSTS ===========================
+  /product-posts:
+    get:
+      tags: [Availability]
+      summary: List product posts
+      description: |
+        Browse the voucher and experience catalogue with filtering and sorting.
+      operationId: listProductPosts
+      parameters:
+        - { name: keyWord, in: query, schema: { type: string } }
+        - name: postType
+          in: query
+          description: '0 = MasterPost; 1 = SingleProductPost'
+          schema: { type: integer, enum: [0, 1] }
+        - { name: template, in: query, schema: { type: string } }
+        - { name: categoryIds, in: query, schema: { type: array, items: { type: string, format: uuid } }, style: form, explode: true }
+        - { name: minSalePrice, in: query, schema: { type: number } }
+        - { name: maxSalePrice, in: query, schema: { type: number } }
+        - { name: sortBy, in: query, schema: { type: string } }
+        - { name: sortDescending, in: query, schema: { type: boolean } }
+        - { name: 'saleContext.agentRefId', in: query, schema: { type: string } }
+        - { name: 'saleContext.channel', in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Paginated list of product posts
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProductPostListResponseEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /product-posts/{id}:
+    get:
+      tags: [Products]
+      summary: Get product post detail
+      description: |
+        Retrieve full detail of a specific voucher or experience product post.
+      operationId: getProductPost
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: 'saleContext.agentRefId', in: query, schema: { type: string } }
+        - { name: 'saleContext.channel', in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: Product post detail
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/ProductPostDetail' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /product-posts/{productId}/variants:
+    get:
+      tags: [Products]
+      summary: List product variants
+      description: |
+        Returns the list of bookable variants for a product post.
+      operationId: getProductVariants
+      parameters:
+        - { name: productId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: List of product variants
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      variants:
+                        type: array
+                        items: { $ref: '#/components/schemas/ProductVariant' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+  /product-posts/confirm-price:
+    post:
+      tags: [Pricing]
+      summary: Confirm product post price
+      description: |
+        Lock in pricing for selected product post variants. Returns a quote for use in booking.
+      operationId: confirmProductPostPrice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [variants]
+              properties:
+                variants:
+                  type: array
+                  items: { $ref: '#/components/schemas/BulkPriceItem' }
+                saleContext: { $ref: '#/components/schemas/SaleContext' }
+      responses:
+        '200':
+          description: Variant pricing result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/BulkPriceResponse' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /product-posts/book:
+    post:
+      tags: [Bookings]
+      summary: Book product post
+      description: |
+        **Idempotency-Key required.** Creates a new product post booking in `ON_HOLD` status (TTL ~30 min).
+      operationId: bookProductPost
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateOrderCartableRequest' }
+      responses:
+        '201': { $ref: '#/components/responses/OrderCreated' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /product-posts/confirm:
+    post:
+      tags: [Bookings]
+      summary: Confirm product post booking
+      description: |
+        **Idempotency-Key required.** Transition booking `ON_HOLD → CONFIRMED`.
+      operationId: confirmProductPostBooking
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      requestBody: { $ref: '#/components/requestBodies/BookingIdBody' }
+      responses:
+        '200': { $ref: '#/components/responses/Order' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+
+  /product-posts/cancel:
+    post:
+      tags: [Bookings]
+      summary: Cancel product post booking
+      description: |
+        Cancel a product post booking. Preview fee first via `GET /bookings/{id}/cancel-preview`.
+      operationId: cancelProductPostBooking
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+        - $ref: '#/components/parameters/IfMatchOptional'
+      requestBody: { $ref: '#/components/requestBodies/CancelBody' }
+      responses:
+        '200': { $ref: '#/components/responses/Order' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ============================== BOOKINGS (QUERY) ========================
+  /bookings:
+    get:
+      tags: [Bookings]
+      summary: List bookings
+      description: |
+        Retrieve a unified list of bookings across all product types.
+
+        Two modes of operation:
+        - **Portal UI**: Use `page`, `pageSize`, `sortBy`, `sortOrder` for standard pagination.
+        - **Delta sync**: Pass `updatedSince` (datetime watermark) and optionally `changeType`
+          to retrieve only bookings changed since the last poll. Recommended polling interval: >= 20 seconds.
+      operationId: listBookings
+      parameters:
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/OrderStatus' } }
+        - { name: fromDate, in: query, schema: { type: string, format: date } }
+        - { name: toDate, in: query, schema: { type: string, format: date } }
+        - { name: partnerOrderRef, in: query, schema: { type: string } }
+        - { name: productType, in: query, schema: { type: array, items: { $ref: '#/components/schemas/ProductType' } }, style: form, explode: false }
+        - { name: updatedSince, in: query, schema: { type: string, format: date-time } }
+        - { name: changeType, in: query, schema: { type: array, items: { $ref: '#/components/schemas/ChangeType' } }, style: form, explode: false }
+        - { name: sortBy, in: query, schema: { type: string, enum: [createdAt, updatedAt, status, totalPayment], default: createdAt } }
+        - { name: sortOrder, in: query, schema: { type: string, enum: [ASC, DESC], default: DESC } }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Paginated list of bookings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderListResponseEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /bookings/{id}:
+    get:
+      tags: [Bookings]
+      summary: Get booking detail
+      description: |
+        Retrieve full details of a specific booking including all line items.
+      operationId: getBooking
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Detail
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/OrderDetail' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /bookings/{id}/vouchers:
+    get:
+      tags: [Vouchers]
+      summary: List booking vouchers
+      description: |
+        Retrieve the list of vouchers and e-tickets for a confirmed booking.
+      operationId: listBookingVouchers
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: List of vouchers
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/Voucher' } }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /bookings/{id}/vouchers/download:
+    post:
+      tags: [Vouchers]
+      summary: Download vouchers
+      description: |
+        Download voucher / e-ticket files as PDF or retrieve a temporary download URL.
+      operationId: downloadVouchers
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                voucherIds:
+                  type: array
+                  description: Empty array downloads all vouchers for the booking
+                  items: { type: string, format: uuid }
+      responses:
+        '200':
+          description: PDF binary or temporary download URL (JSON)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      downloadUrl: { type: string, format: uri }
+                      expiresAt: { type: string, format: date-time }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+            application/pdf:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /bookings/{id}/cancel-preview:
+    get:
+      tags: [Bookings]
+      summary: Preview cancellation fee
+      description: |
+        Returns the estimated cancellation fee based on the current cancellation policy.
+        **Does not perform the cancellation.** Works for all product types.
+      operationId: previewBookingCancel
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Cancellation fee estimate
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/CancelPreview' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  # ============================== CROSS-PRODUCT ===========================
+  /search:
+    post:
+      tags: [Availability]
+      summary: Cross-product search
+      description: |
+        Search multiple product types (hotel, flight, ticket) in a single request. Returns
+        a `sessionId` for use with `GET /sessions/{sessionId}`. Supplements — does not
+        replace — the per-product search APIs.
+      operationId: crossProductSearch
+      parameters:
+        - $ref: '#/components/parameters/Currency'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targets]
+              properties:
+                targets:
+                  type: array
+                  items: { $ref: '#/components/schemas/ProductType' }
+                hotel: { $ref: '#/components/schemas/HotelAvailabilityRequest' }
+                flight: { $ref: '#/components/schemas/FlightAvailabilityRequest' }
+                ticket:
+                  type: object
+                  properties:
+                    usageDate: { type: string, format: date }
+                    sunWorldTicketIds:
+                      type: array
+                      items: { type: string, format: uuid }
+                    airportCode: { type: string }
+      responses:
+        '200':
+          description: Multi-product search results with session ID
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      sessionId: { type: string }
+                      hotels: { $ref: '#/components/schemas/HotelSearchData' }
+                      flights:
+                        type: object
+                        properties:
+                          sessionId: { type: string }
+                          itineraries:
+                            type: array
+                            items: { $ref: '#/components/schemas/FlightItinerary' }
+                      tickets:
+                        type: array
+                        items: { $ref: '#/components/schemas/SunWorldTicket' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /sessions/{sessionId}:
+    get:
+      tags: [Availability]
+      summary: Get cross-product session
+      description: |
+        Retrieve a cached cross-product session created via `POST /search` (TTL ~15 minutes).
+        Returns `410 SESSION_EXPIRED` when expired — call `POST /search` again.
+      operationId: getCrossProductSession
+      parameters:
+        - { name: sessionId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Active session
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      sessionId: { type: string }
+                      expiresAt: { type: string, format: date-time }
+                      targets:
+                        type: array
+                        items: { $ref: '#/components/schemas/ProductType' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/Gone' }
+
+  # ============================== WEBHOOKS ================================
+  /webhooks/subscriptions:
+    post:
+      tags: [Webhooks]
+      summary: Create webhook subscription
+      description: |
+        Register a callback URL to receive booking status events. Each delivery includes
+        `X-Signature` (HMAC-SHA256), `X-Timestamp` (replay protection, +/- 5 minutes),
+        and `X-Event-Id` (deduplication key).
+      operationId: createWebhookSubscription
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookSubscriptionRequest' }
+      responses:
+        '201':
+          description: Subscription created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/WebhookSubscription' }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+      callbacks:
+        bookingStatusChanged: { $ref: '#/components/callbacks/BookingStatusChanged' }
+    get:
+      tags: [Webhooks]
+      summary: List webhook subscriptions
+      operationId: listWebhookSubscriptions
+      responses:
+        '200':
+          description: List of subscriptions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/WebhookSubscription' } }
+                  meta: { $ref: '#/components/schemas/ResponseMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /webhooks/subscriptions/{id}:
+    delete:
+      tags: [Webhooks]
+      summary: Delete webhook subscription
+      operationId: deleteWebhookSubscription
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Subscription deleted successfully }
+
+  # ============================== HEALTH ==================================
+  /health:
+    get:
+      tags: [Operations]
+      operationId: healthCheck
+      summary: API health check
+      description: Liveness probe for partner integration monitoring. No authentication required.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/XRequestId'
+      responses:
+        '200':
+          description: Service healthy
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatusEnvelope'
+
+# ===========================================================================
+# Components
+# ===========================================================================
+components:
+
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token obtained via `POST /auth/token` (OAuth 2.0 Client Credentials).
+
+  parameters:
+    Currency:
+      name: currency
+      in: query
+      description: 'ISO 4217 currency code. VND/KRW: minorUnits=0, USD/INR/TWD: minorUnits=2.'
+      schema:
+        type: string
+        enum: [VND, USD, INR, TWD, KRW]
+        default: VND
+    Page:
+      name: page
+      in: query
+      description: Page number (1-based)
+      schema: { type: integer, minimum: 1, default: 1 }
+    PageSize:
+      name: pageSize
+      in: query
+      description: Items per page
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    AcceptLanguage:
+      name: Accept-Language
+      in: header
+      description: 'BCP-47 language tag (e.g. en-US, vi-VN).'
+      schema: { type: string, default: en-US }
+    XRequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: 'Client-generated UUID. Server generates one if omitted.'
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        UUID for duplicate request prevention. Server caches responses for 48 hours.
+        Same key with different body returns `409 IDEMPOTENCY_KEY_CONFLICT`.
+      schema: { type: string, format: uuid }
+    IdempotencyKeyOptional:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Recommended to prevent duplicate cancellation or subscription.
+      schema: { type: string, format: uuid }
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: |
+        ETag from GET resource. Mismatch returns `412 Precondition Failed` — re-fetch and retry.
+      schema: { type: string }
+    IfMatchOptional:
+      name: If-Match
+      in: header
+      required: false
+      description: Recommended for commit/cancel operations (optimistic concurrency).
+      schema: { type: string }
+    Keyword:
+      name: keyword
+      in: query
+      required: false
+      description: Search keyword for filtering results
+      schema: { type: string }
+    AcceptEncoding:
+      name: Accept-Encoding
+      in: header
+      required: false
+      description: 'Compression. Recommended: `gzip`. Supported: gzip, deflate.'
+      schema: { type: string, default: gzip }
+    TraceParent:
+      name: traceparent
+      in: header
+      required: false
+      description: |
+        W3C Trace Context: `00-<trace-id-32hex>-<span-id-16hex>-<flags-2hex>`. Partners may
+        send this to correlate their traces with Sun's internal trace. Server auto-generates if omitted.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'
+        example: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'
+
+  headers:
+    XRequestId:
+      description: Server-generated request tracking UUID
+      schema: { type: string, format: uuid }
+    XTraceId:
+      description: |
+        W3C Trace Context trace ID (32 hex chars). Included in every response for
+        partner-side incident correlation.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{32}$'
+        example: '4bf92f3577b34da6a3ce929d0e0e4736'
+    XApiVersion:
+      description: API version
+      schema: { type: string, example: '2.0' }
+    XRateLimitLimit:
+      description: Maximum requests allowed in the current window
+      schema: { type: integer }
+    XRateLimitRemaining:
+      description: Remaining requests in the current window
+      schema: { type: integer }
+    XRateLimitReset:
+      description: Window reset time (epoch seconds)
+      schema: { type: integer }
+    RetryAfter:
+      description: Seconds to wait before retrying (429/503)
+      schema: { type: integer }
+    ETag:
+      description: 'Resource version for optimistic concurrency. Send back in If-Match header.'
+      schema: { type: string, example: '"v3"' }
+    CacheControl:
+      description: Cache directive
+      schema: { type: string, example: 'public, max-age=300' }
+    CacheControlPrivate:
+      description: Cache directive for product/booking detail
+      schema: { type: string, example: 'private, max-age=60' }
+    CacheControlPublic:
+      description: Cache directive for master data
+      schema: { type: string, example: 'public, max-age=300' }
+    Deprecation:
+      description: 'Endpoint deprecated (RFC 8594)'
+      schema: { type: string, example: 'true' }
+    Sunset:
+      description: 'Endpoint sunset date (RFC 8594)'
+      schema: { type: string, example: 'Sat, 31 Dec 2026 23:59:59 GMT' }
+
+  requestBodies:
+    BookingIdBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [bookingId]
+            properties:
+              bookingId: { type: string, format: uuid }
+          examples:
+            default:
+              value: { bookingId: 7d3a9c10-5e21-4b88-9f0a-2c1d8e6b4a55 }
+    CancelCommitRequest:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/CancelCommitRequestBody'
+
+    CancelBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [bookingIds]
+            properties:
+              bookingIds:
+                type: array
+                minItems: 1
+                items:
+                  type: string
+                  format: uuid
+              reason:
+                type: string
+                nullable: true
+                description: Free-text cancellation reason
+              reasonCode:
+                type: string
+                nullable: true
+                description: Standardized code from GET /master-data/bookings/cancellation-reasons
+
+  responses:
+    Unauthorized:
+      description: 401 — Missing, invalid, or expired token
+      headers:
+        X-Trace-Id: { $ref: '#/components/headers/XTraceId' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+          example:
+            type: https://api.sunplatform.example/problems/token-expired
+            title: Token expired
+            status: 401
+            code: TOKEN_EXPIRED
+            detail: Access token has expired.
+            instance: /api/v2/hotels/search
+            timestamp: '2026-05-25T08:00:00Z'
+            requestId: a1b2c3d4-...
+            traceId: '4bf92f3577b34da6a3ce929d0e0e4736'
+
+    Forbidden:
+      description: 403 — Insufficient permissions
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+
+    NotFound:
+      description: 404 — Resource not found
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+
+    ValidationError:
+      description: 400 — Request validation failed
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+
+    UnprocessableEntity:
+      description: 422 — Validation business rule
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+          example:
+            type: https://api.sunplatform.example/problems/validation
+            title: Validation failed
+            status: 422
+            code: VALIDATION_ERROR
+            detail: One or more fields are invalid.
+            instance: /api/v2/hotels/book
+            timestamp: '2026-05-25T08:00:00Z'
+            requestId: a1b2c3d4-...
+            errors:
+              - { code: FIELD_REQUIRED, field: checkin, message: 'checkin is required', location: body }
+              - { code: CROSS_FIELD_VALIDATION, field: checkout, message: 'checkout must be after checkin', location: body, rejectedValue: '2026-06-25' }
+
+    Conflict:
+      description: |
+        409 — State conflict:
+          - `IDEMPOTENCY_KEY_CONFLICT` — Key already used with a different body
+          - `BOOKING_STATE_CONFLICT` — Booking state does not allow this operation
+          - `PRICE_CHANGED` — Price has changed since confirmation
+          - `SOLD_OUT` — Inventory exhausted
+          - `STALE_BOOKING_VERSION` — Version mismatch, re-fetch required
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+
+    Gone:
+      description: 410 — Session/booking expired or endpoint sunset
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+          example:
+            type: https://api.sunplatform.example/problems/booking-expired
+            title: Booking expired
+            status: 410
+            code: BOOKING_EXPIRED
+            detail: Held booking has expired. Create a new booking.
+            timestamp: '2026-05-27T03:45:00Z'
+            requestId: a1b2c3d4-...
+
+    PreconditionFailed:
+      description: 412 — ETag mismatch (resource has been modified)
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+
+    RateLimited:
+      description: 429 — Rate limit exceeded
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+        X-RateLimit-Limit: { $ref: '#/components/headers/XRateLimitLimit' }
+        X-RateLimit-Remaining: { $ref: '#/components/headers/XRateLimitRemaining' }
+        X-RateLimit-Reset: { $ref: '#/components/headers/XRateLimitReset' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+
+    ServiceUnavailable:
+      description: 503 — Service temporarily unavailable (maintenance or degraded)
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+          example:
+            type: https://api.sunplatform.example/problems/service-unavailable
+            title: Service unavailable
+            status: 503
+            code: SERVICE_UNAVAILABLE
+            detail: The service is temporarily unavailable. Please retry after the indicated period.
+            retryAfter: 60
+            timestamp: '2026-05-25T08:00:00Z'
+            requestId: a1b2c3d4-...
+
+    UpstreamTimeout:
+      description: 504 — Upstream timeout
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
+
+    Quote:
+      description: Confirmed price quote (with TTL)
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: '#/components/schemas/Quote' }
+              meta: { $ref: '#/components/schemas/ResponseMeta' }
+          example:
+            data:
+              quoteId: QUOTE-HTL-7f3a91
+              totalPrice: { amount: 4200000, currency: VND, minorUnits: 0 }
+              priceChanged: false
+              expiresAt: '2026-05-25T08:15:00Z'
+            meta:
+              apiVersion: '2.0'
+              requestId: c8f29a17-...
+              traceId: '4bf92f3577b34da6a3ce929d0e0e4736'
+              timestamp: '2026-05-25T08:00:00Z'
+
+    Order:
+      description: Booking detail
+      headers:
+        ETag: { $ref: '#/components/headers/ETag' }
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: '#/components/schemas/OrderDetail' }
+              meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    OrderCreated:
+      description: Booking created in ON_HOLD status
+      headers:
+        Location: { description: 'Path to the created resource', schema: { type: string } }
+        ETag: { $ref: '#/components/headers/ETag' }
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: '#/components/schemas/OrderDetail' }
+              meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    MetadataCategories:
+      description: Categories
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Category' } }
+              meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    MetadataLocations:
+      description: Locations
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Location' } }
+              meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    MetadataAirports:
+      description: Airports
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Airport' } }
+              meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    MetadataCurrencies:
+      description: Currencies
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/CurrencyDef' } }
+              meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    MetadataFareFamilies:
+      description: Fare families
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/FareFamily' } }
+              meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    MetadataRbds:
+      description: RBDs
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Rbd' } }
+              meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    MetadataCancellationReasons:
+      description: Cancellation reasons
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/CodeName' } }
+              meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+  callbacks:
+    BookingStatusChanged:
+      '{$request.body#/callbackUrl}':
+        post:
+          summary: 'Booking status event delivered to partner callback URL.'
+          parameters:
+            - { name: X-Signature, in: header, required: true, schema: { type: string }, description: 'HMAC-SHA256(secret, body)' }
+            - { name: X-Timestamp, in: header, required: true, schema: { type: integer }, description: 'Epoch seconds — reject if drift exceeds 5 minutes' }
+            - { name: X-Event-Id, in: header, required: true, schema: { type: string }, description: 'Dedupe key' }
+            - { name: traceparent, in: header, required: false, schema: { type: string } }
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema: { $ref: '#/components/schemas/WebhookEvent' }
+          responses:
+            '2xx': { description: Partner acknowledges receipt }
+            default: { description: 'System retries with exponential backoff + jitter' }
+
+  schemas:
+
+    # ---- Envelope / meta ----
+    ResponseMeta:
+      type: object
+      required: [apiVersion, requestId, timestamp]
+      properties:
+        apiVersion: { type: string, example: '2.0' }
+        requestId: { type: string, format: uuid }
+        traceId:
+          type: string
+          description: 'OpenTelemetry trace ID (32 hex chars) for distributed tracing'
+          pattern: '^[0-9a-f]{32}$'
+          example: '4bf92f3577b34da6a3ce929d0e0e4736'
+        timestamp: { type: string, format: date-time }
+        pagination: { $ref: '#/components/schemas/PaginationMeta' }
+        sort: { $ref: '#/components/schemas/SortMeta' }
+        filter: { $ref: '#/components/schemas/FilterMeta' }
+        session: { $ref: '#/components/schemas/SessionMeta' }
+
+    PaginationMeta:
+      type: object
+      properties:
+        page: { type: integer, example: 1 }
+        pageSize: { type: integer, example: 20 }
+        totalItems: { type: integer, format: int64, example: 123 }
+        totalPages: { type: integer, example: 7 }
+        hasNext: { type: boolean, example: true }
+        hasPrevious: { type: boolean, example: false }
+        nextCursor: { type: string, nullable: true }
+        prevCursor: { type: string, nullable: true }
+
+    SortMeta:
+      type: object
+      properties:
+        sortBy: { type: string, example: createdAt }
+        sortOrder: { type: string, enum: [ASC, DESC], example: DESC }
+
+    FilterMeta:
+      type: object
+      properties:
+        appliedFilters:
+          type: object
+          additionalProperties: true
+
+    SessionMeta:
+      type: object
+      properties:
+        sessionId: { type: string }
+        expiresAt: { type: string, format: date-time }
+
+    ResponseLinks:
+      type: object
+      properties:
+        self: { type: string }
+        first: { type: string }
+        previous: { type: string, nullable: true }
+        next: { type: string, nullable: true }
+        last: { type: string }
+
+    AuditMeta:
+      type: object
+      required: [createdAt, updatedAt, version]
+      description: |
+        Audit metadata. Wire field name is `audit`. The `version` field is the source for `ETag`.
+      properties:
+        createdAt: { type: string, format: date-time }
+        createdBy: { type: string, nullable: true }
+        updatedAt: { type: string, format: date-time }
+        updatedBy: { type: string, nullable: true }
+        version: { type: integer, example: 3 }
+
+    # ---- Error (RFC 9457) ----
+    ProblemDetails:
+      type: object
+      required: [type, title, status, code, requestId, timestamp]
+      description: RFC 9457 — Problem Details for HTTP APIs
+      properties:
+        type:
+          type: string
+          format: uri
+          description: URI identifying the error type
+          example: 'https://api.sunplatform.example/problems/hotel-not-found'
+        title:
+          type: string
+          description: Short summary, stable
+          example: Hotel not found
+        status: { type: integer, example: 404 }
+        detail:
+          type: string
+          description: Detailed description, may include actual values
+        instance:
+          type: string
+          description: Path of the request that caused the error
+        code: { $ref: '#/components/schemas/ErrorCode' }
+        requestId: { type: string, format: uuid }
+        traceId: { type: string, pattern: '^[0-9a-f]{32}$' }
+        timestamp: { type: string, format: date-time }
+        retryAfter: { type: integer, nullable: true, description: For 429/503 }
+        helpUrl: { type: string, format: uri, nullable: true }
+        errors:
+          type: array
+          nullable: true
+          description: Multi-error (validation, batch)
+          items: { $ref: '#/components/schemas/FieldError' }
+
+    FieldError:
+      type: object
+      required: [code, field, message, location]
+      properties:
+        code: { type: string, example: FIELD_REQUIRED }
+        field: { type: string, example: 'passengers[0].dateOfBirth' }
+        message: { type: string }
+        location: { type: string, enum: [body, query, path, header] }
+        rejectedValue: {}
+        constraints:
+          type: object
+          additionalProperties: true
+
+    ErrorCode:
+      type: string
+      description: 'SCREAMING_SNAKE_CASE error code catalogue'
+      enum:
+        - VALIDATION_ERROR
+        - INVALID_DATE_RANGE
+        - FIELD_REQUIRED
+        - FIELD_INVALID_FORMAT
+        - FIELD_OUT_OF_RANGE
+        - FIELD_INVALID_VALUE
+        - FIELD_TOO_LONG
+        - FIELD_TOO_SHORT
+        - FIELD_DUPLICATE
+        - CROSS_FIELD_VALIDATION
+        - TOKEN_INVALID
+        - TOKEN_EXPIRED
+        - UNAUTHENTICATED
+        - PERMISSION_DENIED
+        - FORBIDDEN
+        - NOT_FOUND
+        - BOOKING_NOT_FOUND
+        - PRODUCT_NOT_FOUND
+        - HOTEL_NOT_FOUND
+        - FLIGHT_NOT_FOUND
+        - TICKET_NOT_FOUND
+        - SESSION_NOT_FOUND
+        - SESSION_EXPIRED
+        - IDEMPOTENCY_KEY_CONFLICT
+        - DUPLICATE_REQUEST
+        - BOOKING_STATE_CONFLICT
+        - STALE_BOOKING_VERSION
+        - BOOKING_EXPIRED
+        - BOOKING_ALREADY_CONFIRMED
+        - BOOKING_ALREADY_CANCELLED
+        - CANCEL_NOT_ALLOWED
+        - PRICE_CHANGED
+        - PRICE_NOT_AVAILABLE
+        - TOTAL_AMOUNT_MISMATCH
+        - CURRENCY_NOT_SUPPORTED
+        - SOLD_OUT
+        - HOTEL_UNAVAILABLE
+        - ROOM_UNAVAILABLE
+        - FLIGHT_UNAVAILABLE
+        - TICKET_UNAVAILABLE
+        - INVENTORY_EXHAUSTED
+        - QUOTE_EXPIRED
+        - RATE_LIMITED
+        - SERVICE_UNAVAILABLE
+        - UPSTREAM_TIMEOUT
+        - UPSTREAM_ERROR
+        - INTERNAL_ERROR
+
+    # ---- Common ----
+    Money:
+      type: object
+      required: [amount, currency]
+      description: |
+        ISO 4217 monetary amount. `amount` is an **integer in minor units** (int64).
+        - VND/KRW (minorUnits=0): `1500000` = 1,500,000 VND
+        - USD/INR (minorUnits=2): `1999` = $19.99
+        Floating-point is never used to avoid rounding errors.
+
+        OCTO/Klook compatibility: `amount` maps to OCTO `retail`,
+        `minorUnits` maps to OCTO `currencyPrecision`. Same formula:
+        `display_value = amount / (10 ** minorUnits)`.
+        See https://docs.octo.travel/octo-api-core/availability
+      x-octo-mapping:
+        amount: retail
+        currency: currency
+        minorUnits: currencyPrecision
+      properties:
+        amount:
+          type: integer
+          format: int64
+          example: 1500000
+        currency: { type: string, example: VND }
+        minorUnits: { type: integer, example: 0, description: 'VND/KRW=0, USD/INR=2. Equivalent to OCTO `currencyPrecision`.' }
+        displayAmount:
+          type: string
+          nullable: true
+          description: 'Locale-formatted display string — do not use for calculations'
+          example: '1.500.000 ₫'
+
+    # ---- Enums ----
+    OrderStatus:
+      type: string
+      enum: [ON_HOLD, CONFIRMED, RELEASED, CANCELLED]
+      description: |
+        Booking lifecycle states aligned with OCTO standard and Agoda:
+          - `ON_HOLD`   — Booking created with inventory reserved, TTL ~30 min (OCTO: `ON_HOLD`, Agoda: n/a — auto-confirms)
+          - `CONFIRMED` — Booking confirmed and ticketed (OCTO: `CONFIRMED`, Agoda: `BookingConfirmed`/`BookingCharged`)
+          - `RELEASED`  — Cancelled while on hold, no fee (OCTO: `CANCELLED` with refund=FULL, Agoda: n/a)
+          - `CANCELLED` — Cancelled after confirmed, fee may apply (OCTO: `CANCELLED` with refund=PARTIAL/NONE, Agoda: `BookingCancelled`)
+        See https://docs.octo.travel/octo-api-core/bookings for the OCTO spec.
+        See https://developer.agoda.com/demand/docs/json-book-api for Agoda states.
+      x-octo-mapping:
+        ON_HOLD: ON_HOLD
+        CONFIRMED: CONFIRMED
+        RELEASED: CANCELLED
+        CANCELLED: CANCELLED
+      x-agoda-mapping:
+        ON_HOLD: (not explicit — Agoda auto-confirms)
+        CONFIRMED: BookingConfirmed / BookingCharged
+        RELEASED: (not applicable)
+        CANCELLED: BookingCancelled
+
+    PaymentStatus:
+      type: string
+      enum: [PENDING, PAID, PARTIALLY_PAID, REFUNDED, PARTIALLY_REFUNDED, FAILED]
+
+    ProductType:
+      type: string
+      enum: [HOTEL, FLIGHT, TICKET, COMBO, PRODUCT_POST]
+
+    ChangeType:
+      type: string
+      enum: [CREATED, MODIFIED, CANCELLED]
+      description: |
+        Booking change type for delta sync (`GET /bookings?updatedSince&changeType`).
+        `CREATED` for new bookings, `MODIFIED`/`CANCELLED` for updated or cancelled bookings.
+
+    Occupancy:
+      type: object
+      properties:
+        adults: { type: integer, minimum: 1, maximum: 9, default: 1 }
+        children: { type: integer, minimum: 0, maximum: 9, default: 0 }
+        infants: { type: integer, minimum: 0, maximum: 9, default: 0 }
+        rooms: { type: integer, minimum: 1, maximum: 9, default: 1 }
+
+    Contact:
+      type: object
+      required: [email, phone]
+      description: |
+        Contact information for the booking. Field names follow industry conventions:
+        - `email` / `phone` — short-form (Stripe, Expedia pattern)
+        - OCTO equivalents: `emailAddress`, `phoneNumber`
+        - Optional `fullName`, `locales`, `postalCode` added for OCTO compatibility.
+        See https://docs.octo.travel/octo-api-core/bookings
+      properties:
+        fullName:
+          type: string
+          nullable: true
+          description: 'Full name (OCTO `fullName`). If omitted, server concatenates firstName + lastName.'
+        firstName: { type: string }
+        lastName: { type: string }
+        email: { type: string, format: email, description: 'OCTO equivalent: `emailAddress`' }
+        phone: { type: string, example: '+84901234567', description: 'E.164 format. OCTO equivalent: `phoneNumber`' }
+        country: { type: string, example: VN, description: 'ISO 3166-1 alpha-2' }
+        locales:
+          type: array
+          nullable: true
+          description: 'BCP 47 locale tags for communication preference (OCTO `locales`). Falls back to Accept-Language if omitted.'
+          items: { type: string, example: en }
+        postalCode:
+          type: string
+          nullable: true
+          description: 'Postal / ZIP code (OCTO `postalCode`). Optional.'
+
+    Person:
+      type: object
+      required: [firstName, lastName]
+      properties:
+        firstName: { type: string }
+        lastName: { type: string }
+
+    Passenger:
+      type: object
+      required: [firstName, lastName, dateOfBirth, documentType, documentNumber]
+      properties:
+        firstName: { type: string }
+        lastName: { type: string }
+        dateOfBirth: { type: string, format: date }
+        gender: { type: string, enum: [M, F] }
+        documentType: { type: string, enum: [PASSPORT, ID_CARD] }
+        documentNumber: { type: string }
+        nationality: { type: string, example: VN }
+
+    SaleContext:
+      type: object
+      description: |
+        Partner / agent sales context. Captures who sold the booking and through
+        which channel — used for commission tracking and reporting.
+      properties:
+        agentRefId: { type: string }
+        agentName: { type: string }
+        channel: { type: string, default: NONE }
+        seller: { type: string, description: 'Seller identifier (agent or staff who made the sale)' }
+
+    CodeName:
+      type: object
+      properties:
+        code: { type: string }
+        name: { type: string }
+
+    PaginatedItemsEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            items:
+              type: array
+              items: {}
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+        links: { $ref: '#/components/schemas/ResponseLinks' }
+
+    MasterDataItem:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string }
+        name: { type: string }
+        description: { type: string, nullable: true }
+
+    LocationListEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/Location' }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    AirportListEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/Airport' }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    CurrencyListEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/CurrencyDef' }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    RbdListEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/Rbd' }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    CodeNameListEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/CodeName' }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    HealthStatusEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            status: { type: string, enum: [UP, DOWN, DEGRADED], example: UP }
+            timestamp: { type: string, format: date-time }
+            version: { type: string, example: '2.0.0' }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    CancelCommitRequestBody:
+      type: object
+      required: [bookingIds]
+      properties:
+        bookingIds:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            format: uuid
+        reason:
+          type: string
+          description: Free-text cancellation reason
+        reasonCode:
+          type: string
+          description: Standardized code from GET /master-data/bookings/cancellation-reasons
+
+    # ---- Auth ----
+    TokenRequest:
+      type: object
+      required: [clientId, clientSecret, grantType]
+      properties:
+        clientId: { type: string }
+        clientSecret: { type: string }
+        grantType: { type: string, enum: [client_credentials] }
+
+    TokenData:
+      type: object
+      properties:
+        accessToken: { type: string }
+        tokenType: { type: string, example: Bearer }
+        expiresIn: { type: integer, example: 3600 }
+        scope: { type: string, example: 'ota.read ota.book' }
+
+    IntrospectData:
+      type: object
+      properties:
+        active: { type: boolean }
+        clientId: { type: string }
+        scope: { type: string }
+        expiresAt: { type: string, format: date-time }
+
+    # ---- Metadata ----
+    Category:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, example: HOTEL }
+        name: { type: string, example: Hotels }
+        parentId: { type: string, format: uuid, nullable: true }
+
+    Location:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, example: DAD }
+        name: { type: string, example: Da Nang }
+        type: { type: string, enum: [CITY, AIRPORT, LANDMARK] }
+
+    Airport:
+      type: object
+      properties:
+        code: { type: string, example: SGN, description: IATA }
+        name: { type: string, example: Tan Son Nhat }
+        city: { type: string, example: 'Ho Chi Minh City' }
+        country: { type: string, example: VN }
+
+    CurrencyDef:
+      type: object
+      properties:
+        code: { type: string, example: VND }
+        name: { type: string, example: Vietnamese Dong }
+        minorUnits: { type: integer, example: 0 }
+
+    FareFamily:
+      type: object
+      properties:
+        code: { type: string, example: Y }
+        name: { type: string, example: Economy }
+        description: { type: string }
+
+    Rbd:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, example: Y }
+        familyName: { type: string, example: Economy }
+        description: { type: string }
+
+    # ---- Hotels ----
+    HotelAvailabilityRequest:
+      type: object
+      required: [stayDates, roomRequests]
+      properties:
+        stayDates:
+          type: object
+          required: [checkin, checkout]
+          description: Stay period date boundaries (StayDateRange pattern).
+          properties:
+            checkin: { type: string, format: date, example: '2026-07-01' }
+            checkout: { type: string, format: date, example: '2026-07-03' }
+        roomRequests:
+          type: array
+          description: List of requested rooms and their corresponding occupancies (Supports Multi-room).
+          items:
+            type: object
+            required: [roomCount, guestCounts]
+            properties:
+              roomCount: { type: integer, minimum: 1, maximum: 9, default: 1, description: The number of rooms that share this exact occupancy layout. }
+              guestCounts:
+                type: array
+                description: Detailed breakdown of guests within the room.
+                items:
+                  type: object
+                  required: [ageQualifyingCode, count]
+                  properties:
+                    ageQualifyingCode: { type: string, enum: [ADT, CHD, INF, SRC], example: ADT, description: "OTA Standard Age Qualifying Code: ADT (Adult >=18), CHD (Child 2-17), INF (Infant <2), SRC (Senior >=60)." }
+                    count: { type: integer, minimum: 1, maximum: 9, default: 1, description: Number of guests belonging to this age category. }
+                    ages: { type: array, description: Mandatorily required if ageQualifyingCode is CHD to calculate precise room rates., items: { type: integer, minimum: 0, maximum: 17 }, example: [7] }
+        searchCriteria:
+          type: object
+          description: Advanced scoping and filtering metrics for the search query.
+          properties:
+            airportCode: { type: string, maxLength: 10, example: DAD }
+            ratePlanCodes: { type: array, items: { type: string, maxLength: 50 }, example: ["BAR"] }
+            ratePlanIds: { type: array, items: { type: string, format: uuid } }
+
+    HotelSearchResponseEnvelope:
+      type: object
+      properties:
+        data: { $ref: '#/components/schemas/HotelSearchData' }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+        links: { $ref: '#/components/schemas/ResponseLinks' }
+
+    HotelSearchData:
+      type: object
+      properties:
+        hotels:
+          type: array
+          items: { $ref: '#/components/schemas/HotelSearchItem' }
+        totalCount: { type: integer }
+
+    HotelSearchItem:
+      type: object
+      properties:
+        hotel: { $ref: '#/components/schemas/HotelSummary' }
+        roomTypes:
+          type: array
+          items: { $ref: '#/components/schemas/RoomTypeOption' }
+        media:
+          type: array
+          items: { type: string, format: uri }
+        totalPrice: { $ref: '#/components/schemas/Money' }
+        savingPercent: { type: number }
+        rbds:
+          type: array
+          items: { type: string }
+
+    HotelSummary:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        starRating: { type: integer }
+        address: { type: string }
+
+    RoomType:
+      type: object
+      description: Room type (catalog only — no pricing or availability)
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, example: DLX }
+        name: { type: string, example: Deluxe Sea View }
+        description: { type: string, nullable: true }
+        maxOccupancy: { type: integer, example: 2 }
+        bedConfiguration: { type: string, example: '1 King bed' }
+        sizeSqm: { type: number, nullable: true, example: 35 }
+        media:
+          type: array
+          items: { type: string, format: uri }
+        amenities:
+          type: array
+          items: { type: string }
+
+    RoomTypeOption:
+      type: object
+      properties:
+        roomType:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            name: { type: string }
+            maxOccupancy: { type: integer }
+        pricing:
+          type: object
+          properties:
+            totalPrice: { $ref: '#/components/schemas/Money' }
+        availability:
+          type: object
+          properties:
+            remaining: { type: integer }
+
+    HotelDetail:
+      type: object
+      properties:
+        info: { $ref: '#/components/schemas/HotelSummary' }
+        checkInTime: { type: string, example: '14:00' }
+        checkOutTime: { type: string, example: '12:00' }
+        roomTypes:
+          type: array
+          items: { $ref: '#/components/schemas/RoomType' }
+        ratePlans:
+          type: array
+          items: { $ref: '#/components/schemas/RatePlan' }
+        cancelPolicies:
+          type: array
+          items: { $ref: '#/components/schemas/CancelPolicy' }
+        audit: { $ref: '#/components/schemas/AuditMeta' }
+
+    RatePlan:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, example: BAR }
+        name: { type: string, example: Best Available Rate }
+        description: { type: string }
+        isRefundable: { type: boolean }
+
+    CancelPolicy:
+      type: object
+      properties:
+        beforeDays: { type: integer, example: 7 }
+        feePercent: { type: number, example: 0 }
+        feeAmount: { $ref: '#/components/schemas/Money' }
+
+    HotelConfirmPriceRequest:
+      type: object
+      required: [hotelId, ratePlanId, checkin, checkout]
+      properties:
+        hotelId: { type: string, format: uuid }
+        ratePlanId: { type: string, format: uuid }
+        roomTypeId: { type: string, format: uuid }
+        checkin: { type: string, format: date }
+        checkout: { type: string, format: date }
+        occupancy: { $ref: '#/components/schemas/Occupancy' }
+
+    HotelOrderRequest:
+      type: object
+      required: [quoteId, contact]
+      properties:
+        quoteId: { type: string }
+        guests:
+          type: array
+          items: { $ref: '#/components/schemas/Person' }
+        contact: { $ref: '#/components/schemas/Contact' }
+        note: { type: string, nullable: true }
+        partnerOrderRef:
+          type: string
+          nullable: true
+          description: |
+            Partner-side order reference for reconciliation.
+            Equivalent to OCTO `resellerReference`
+            (https://docs.octo.travel/octo-api-core/bookings).
+        saleContext: { $ref: '#/components/schemas/SaleContext' }
+
+    # ---- Flights ----
+    FlightAvailabilityRequest:
+      type: object
+      required: [departure, arrival, departureDate]
+      properties:
+        departure: { type: string, maxLength: 10, example: SGN }
+        arrival: { type: string, maxLength: 10, example: DAD }
+        departureDate: { type: string, format: date }
+        arrivalDate: { type: string, format: date, nullable: true }
+        adults: { type: integer, minimum: 1, maximum: 9, default: 1 }
+        children: { type: integer, minimum: 0, maximum: 9, default: 0 }
+        infants: { type: integer, minimum: 0, maximum: 9, default: 0 }
+        currency: { type: string, maxLength: 5, default: VND }
+
+    FlightSearchResponseEnvelope:
+      type: object
+      properties:
+        data: { $ref: '#/components/schemas/FlightSearchData' }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+        links: { $ref: '#/components/schemas/ResponseLinks' }
+
+    FlightSearchData:
+      type: object
+      properties:
+        flightData:
+          type: object
+          properties:
+            sessionId: { type: string }
+            itineraries:
+              type: array
+              items: { $ref: '#/components/schemas/FlightItinerary' }
+        totalCount: { type: integer }
+
+    FlightItinerary:
+      type: object
+      properties:
+        itineraryId: { type: string }
+        flightNo: { type: string, example: VN123 }
+        departure: { type: string, example: SGN }
+        arrival: { type: string, example: DAD }
+        departTime: { type: string, format: date-time }
+        arriveTime: { type: string, format: date-time }
+        fareFamily: { type: string, example: Economy }
+        price: { $ref: '#/components/schemas/Money' }
+
+    FlightDetail:
+      type: object
+      properties:
+        sessionId: { type: string }
+        itineraryId: { type: string }
+        flightNo: { type: string }
+        baggage: { type: string, example: 20kg }
+        refundable: { type: boolean }
+        price: { $ref: '#/components/schemas/Money' }
+
+    FlightOrderRequest:
+      type: object
+      required: [quoteId, passengers, contact]
+      properties:
+        quoteId: { type: string }
+        passengers:
+          type: array
+          items: { $ref: '#/components/schemas/Passenger' }
+        contact: { $ref: '#/components/schemas/Contact' }
+        partnerOrderRef: { type: string, nullable: true }
+        saleContext: { $ref: '#/components/schemas/SaleContext' }
+
+    # ---- Tickets ----
+    TicketAvailabilityResponseEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/SunWorldTicket' } }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    SunWorldTicket:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string }
+        name: { type: string }
+        price: { $ref: '#/components/schemas/Money' }
+        multiple: { type: integer, default: 1 }
+        minQuantity: { type: integer, default: 1 }
+        media:
+          type: array
+          items: { type: string, format: uri }
+
+    TicketOrderRequest:
+      type: object
+      required: [quoteId, contact]
+      properties:
+        quoteId: { type: string }
+        contact: { $ref: '#/components/schemas/Contact' }
+        partnerOrderRef: { type: string, nullable: true }
+        saleContext: { $ref: '#/components/schemas/SaleContext' }
+
+    # ---- Combos ----
+    ComboAvailabilityRequest:
+      type: object
+      required: [departure, arrival, departureDate, checkin, checkout]
+      properties:
+        departure: { type: string }
+        arrival: { type: string }
+        departureDate: { type: string, format: date }
+        arrivalDate: { type: string, format: date, nullable: true }
+        checkin: { type: string, format: date }
+        checkout: { type: string, format: date }
+        location: { type: string, nullable: true }
+        airportCode: { type: string, nullable: true }
+        rooms: { type: integer, nullable: true }
+        adults: { type: integer, nullable: true }
+        children: { type: integer, nullable: true }
+        infants: { type: integer, nullable: true }
+        isIncludedTicket: { type: boolean, default: true }
+        isIncludedHotel: { type: boolean, default: true }
+        ratePlanCodes:
+          type: array
+          items: { type: string }
+        ratePlanIds:
+          type: array
+          items: { type: string, format: uuid }
+
+    ComboAvailabilityResponseEnvelope:
+      type: object
+      properties:
+        data: { $ref: '#/components/schemas/ComboAvailabilityData' }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+
+    ComboAvailabilityData:
+      type: object
+      properties:
+        flight:
+          type: object
+          properties:
+            sessionId: { type: string }
+        hotel: { $ref: '#/components/schemas/HotelSearchData' }
+        combos:
+          type: array
+          items: { $ref: '#/components/schemas/ComboItem' }
+        totalCount: { type: integer }
+
+    ComboItem:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        savingPercent: { type: number }
+        totalPrice: { $ref: '#/components/schemas/Money' }
+
+    ComboDetail:
+      type: object
+      properties:
+        flights:
+          type: array
+          items: { $ref: '#/components/schemas/FlightItinerary' }
+        hotel: { $ref: '#/components/schemas/HotelSummary' }
+        tickets:
+          type: array
+          items: { $ref: '#/components/schemas/SunWorldTicket' }
+
+    ComboConfirmPriceRequest:
+      type: object
+      required: [sessionId, hotelId]
+      properties:
+        sessionId: { type: string }
+        hotelId: { type: string, format: uuid }
+        flightFareId: { type: string }
+        ticketSelections:
+          type: array
+          items:
+            type: object
+            required: [ticketId, quantity]
+            properties:
+              ticketId: { type: string, format: uuid }
+              quantity: { type: integer, minimum: 1 }
+
+    ComboOrderRequest:
+      type: object
+      required: [quoteId, contact]
+      properties:
+        quoteId: { type: string }
+        guests:
+          type: array
+          items: { $ref: '#/components/schemas/Person' }
+        passengers:
+          type: array
+          items: { $ref: '#/components/schemas/Passenger' }
+        contact: { $ref: '#/components/schemas/Contact' }
+        partnerOrderRef: { type: string, nullable: true }
+        saleContext: { $ref: '#/components/schemas/SaleContext' }
+
+    # ---- Product Posts ----
+    ProductPostListResponseEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/ProductPostSummary' }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+        links: { $ref: '#/components/schemas/ResponseLinks' }
+
+    ProductPostSummary:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string }
+        name: { type: string }
+        slug: { type: string }
+        postType: { type: integer, enum: [0, 1] }
+        priceFrom: { $ref: '#/components/schemas/Money' }
+        thumbnailUrl: { type: string, format: uri }
+
+    ProductPostDetail:
+      allOf:
+        - $ref: '#/components/schemas/ProductPostSummary'
+        - type: object
+          properties:
+            items:
+              type: array
+              items:
+                type: object
+                properties:
+                  productId: { type: string, format: uuid }
+                  productName: { type: string }
+            sections:
+              type: array
+              items: { type: object }
+            mediaFiles:
+              type: array
+              items: { type: object }
+            faqs:
+              type: array
+              items: { type: object }
+            translations:
+              type: array
+              items: { type: object }
+            audit: { $ref: '#/components/schemas/AuditMeta' }
+
+    ProductVariant:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string }
+        name: { type: string }
+        price: { $ref: '#/components/schemas/Money' }
+        attributes:
+          type: array
+          items:
+            type: object
+            properties:
+              key: { type: string }
+              value: { type: string }
+
+    BulkPriceItem:
+      type: object
+      required: [productPostId, productId, productVariantId, quantity, usageDate]
+      properties:
+        productPostId: { type: string, format: uuid }
+        productId: { type: string, format: uuid }
+        productVariantId: { type: string, format: uuid }
+        quantity: { type: integer, minimum: 1 }
+        usageDate: { type: string, format: date }
+
+    BulkPriceResponse:
+      type: object
+      properties:
+        variants:
+          type: array
+          items:
+            type: object
+            properties:
+              productVariantId: { type: string, format: uuid }
+              quantity: { type: integer }
+              price: { $ref: '#/components/schemas/Money' }
+              priceCodes:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: { type: string }
+                    type: { type: string }
+        totalAmount: { $ref: '#/components/schemas/Money' }
+
+    CreateOrderCartableRequest:
+      type: object
+      required: [contact, items]
+      properties:
+        amount: { $ref: '#/components/schemas/Money' }
+        contact: { $ref: '#/components/schemas/Contact' }
+        note: { type: string, nullable: true }
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [productId, productVariantId, quantity]
+            properties:
+              productId: { type: string, format: uuid }
+              productVariantId: { type: string, format: uuid }
+              quantity: { type: integer, minimum: 1 }
+              price: { $ref: '#/components/schemas/Money' }
+              usageDate: { type: string, format: date }
+        languageCode: { type: string, default: vi }
+        partnerOrderRef: { type: string, nullable: true }
+        saleContext: { $ref: '#/components/schemas/SaleContext' }
+
+    # ---- Bookings ----
+    OrderListResponseEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/OrderSummary' }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
+        links: { $ref: '#/components/schemas/ResponseLinks' }
+
+    OrderSummary:
+      type: object
+      required: [id, orderCode, productType, status, totalPayment, audit]
+      properties:
+        id: { type: string, format: uuid }
+        orderCode: { type: string, example: SGR-2607-000123 }
+        partnerOrderRef: { type: string, nullable: true }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        productType: { $ref: '#/components/schemas/ProductType' }
+        totalPayment: { $ref: '#/components/schemas/Money' }
+        changeType: { $ref: '#/components/schemas/ChangeType' }
+        previousStatus: { $ref: '#/components/schemas/OrderStatus' }
+        audit: { $ref: '#/components/schemas/AuditMeta' }
+
+    OrderDetail:
+      type: object
+      required: [id, orderCode, status, audit]
+      properties:
+        id: { type: string, format: uuid }
+        orderCode: { type: string, example: SGR-2607-000123 }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        paymentStatus: { $ref: '#/components/schemas/PaymentStatus' }
+        productType: { $ref: '#/components/schemas/ProductType' }
+        cancelReason: { type: string, nullable: true }
+        expireAt: { type: string, format: date-time, nullable: true }
+        subTotal: { $ref: '#/components/schemas/Money' }
+        totalPayment: { $ref: '#/components/schemas/Money' }
+        paymentCurrencyCode: { type: string }
+        partnerOrderRef:
+          type: string
+          nullable: true
+          description: |
+            Partner-side order reference for reconciliation.
+            Equivalent to OCTO `resellerReference`
+            (https://docs.octo.travel/octo-api-core/bookings).
+        orderItems:
+          type: object
+          properties:
+            flights: { type: array, items: { type: object } }
+            hotels: { type: array, items: { type: object } }
+            tickets: { type: array, items: { type: object } }
+            combo: { type: array, items: { type: object } }
+            productPosts: { type: array, items: { type: object } }
+        note: { type: string, nullable: true }
+        saleContext: { $ref: '#/components/schemas/SaleContext' }
+        audit: { $ref: '#/components/schemas/AuditMeta' }
+
+    CancelPreview:
+      type: object
+      description: Cancellation fee estimate — preview only, does not perform cancellation
+      properties:
+        bookingId: { type: string, format: uuid }
+        currentStatus: { $ref: '#/components/schemas/OrderStatus' }
+        canCancel: { type: boolean }
+        cancelFee: { $ref: '#/components/schemas/Money' }
+        refundAmount: { $ref: '#/components/schemas/Money' }
+        policy:
+          type: string
+          example: 'Free cancellation up to 7 days before check-in; 100% fee thereafter.'
+        breakdown:
+          type: array
+          items:
+            type: object
+            properties:
+              code: { type: string, example: NO_REFUND }
+              label: { type: string }
+              amount: { $ref: '#/components/schemas/Money' }
+
+    Voucher:
+      type: object
+      properties:
+        voucherId: { type: string, format: uuid }
+        type: { type: string, enum: [E_TICKET, HOTEL_VOUCHER, PARK_TICKET] }
+        code: { type: string }
+        status: { type: string, enum: [ACTIVE, USED, EXPIRED, REFUNDED] }
+        downloadUrl: { type: string, format: uri, nullable: true }
+
+    Quote:
+      type: object
+      properties:
+        quoteId: { type: string, example: QUOTE-HTL-7f3a91 }
+        totalPrice: { $ref: '#/components/schemas/Money' }
+        priceChanged: { type: boolean, example: false }
+        expiresAt: { type: string, format: date-time }
+        breakdown:
+          type: object
+          nullable: true
+          additionalProperties: { $ref: '#/components/schemas/Money' }
+
+    # ---- Webhooks ----
+    WebhookEventType:
+      type: string
+      enum:
+        - booking.created
+        - booking.held
+        - booking.confirmed
+        - booking.released
+        - booking.cancelled
+        - booking.modified
+        - payment.paid
+        - payment.refunded
+
+    WebhookSubscriptionRequest:
+      type: object
+      required: [callbackUrl, events, secret]
+      properties:
+        callbackUrl: { type: string, format: uri, description: 'Partner HTTPS callback URL' }
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/WebhookEventType' }
+        secret: { type: string, description: 'Shared secret for HMAC-SHA256 signature' }
+
+    WebhookSubscription:
+      type: object
+      properties:
+        subscriptionId: { type: string, format: uuid }
+        callbackUrl: { type: string, format: uri }
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/WebhookEventType' }
+        status: { type: string, enum: [ACTIVE, DISABLED] }
+        audit: { $ref: '#/components/schemas/AuditMeta' }
+
+    WebhookEvent:
+      type: object
+      required: [eventId, eventType, occurredAt, data]
+      properties:
+        eventId: { type: string, format: uuid, description: 'Unique event ID for deduplication' }
+        eventType: { $ref: '#/components/schemas/WebhookEventType' }
+        occurredAt: { type: string, format: date-time }
+        traceId: { type: string, pattern: '^[0-9a-f]{32}$' }
+        data:
+          type: object
+          properties:
+            bookingId: { type: string, format: uuid }
+            orderCode: { type: string }
+            status: { $ref: '#/components/schemas/OrderStatus' }
+            previousStatus: { $ref: '#/components/schemas/OrderStatus' }
+            changeType: { $ref: '#/components/schemas/ChangeType' }
+            productType: { $ref: '#/components/schemas/ProductType' }
+            partnerOrderRef: { type: string, nullable: true }

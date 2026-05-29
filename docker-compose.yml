@@ -1,0 +1,52 @@
+services:
+
+  swagger-ui:
+    image: swaggerapi/swagger-ui:latest
+    container_name: sun-ota-swagger-ui
+    environment:
+      SWAGGER_JSON: /openapi/ota-api-openapi.yaml
+      BASE_URL: /api-reference
+      DEEP_LINKING: "true"
+      DISPLAY_OPERATION_ID: "false"
+      DEFAULT_MODELS_EXPAND_DEPTH: "1"
+      DEFAULT_MODEL_EXPAND_DEPTH: "1"
+      SHOW_EXTENSIONS: "true"
+      SHOW_COMMON_EXTENSIONS: "true"
+      FILTER: "true"
+      PERSIST_AUTHORIZATION: "true"
+    volumes:
+      - ./ota-api-openapi.yaml:/openapi/ota-api-openapi.yaml:ro
+    networks:
+      - docs-net
+    restart: unless-stopped
+
+  mkdocs:
+    image: squidfunk/mkdocs-material:latest
+    container_name: sun-ota-mkdocs
+    working_dir: /site
+    volumes:
+      - ./mkdocs/mkdocs.yml:/site/mkdocs.yml:ro
+      - ./docs:/site/docs:ro
+    command: serve --dev-addr=0.0.0.0:8000
+    networks:
+      - docs-net
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:latest
+    container_name: sun-ota-docs-nginx
+    ports:
+      - "${DOCS_PORT:-8090}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - swagger-ui
+      - mkdocs
+    networks:
+      - docs-net
+    restart: unless-stopped
+
+networks:
+  docs-net:
+    name: sun-ota-docs-net
+    driver: bridge

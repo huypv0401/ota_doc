@@ -1,0 +1,143 @@
+site_name: Sun OTA Partner API — Documentation
+site_description: >-
+  API specification and integration guide for OTA partners
+  on the Sun platform.
+copyright: Copyright &copy; 2026 Sun Platform Tech Team
+site_author: Sun Platform Tech Team
+
+docs_dir: docs
+site_dir: /tmp/site
+
+extra_css:
+  - stylesheets/extra.css
+
+exclude_docs: |
+  *.jpg
+  *.json
+
+theme:
+  name: material
+  language: en
+
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: white
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: black
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+  features:
+    # Section behaviour — collapsible groups in the left nav
+    # (no navigation.sections, no navigation.expand → groups collapse by default,
+    #  user can click to expand)
+    - theme.footer.hidden
+    - navigation.path
+    - navigation.top
+    - navigation.tracking
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+    - toc.follow
+
+  icon:
+    logo: material/api
+    repo: fontawesome/brands/github
+    admonition:
+      note:     octicons/tag-16
+      abstract: octicons/checklist-16
+      info:     octicons/info-16
+      tip:      octicons/squirrel-16
+      success:  octicons/check-16
+      question: octicons/question-16
+      warning:  octicons/alert-16
+      failure:  octicons/x-circle-16
+      danger:   octicons/zap-16
+      bug:      octicons/bug-16
+      example:  octicons/beaker-16
+      quote:    octicons/quote-16
+
+  font:
+    text: Inter
+    code: JetBrains Mono
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link:
+      name: GitHub
+
+plugins:
+  - search:
+      lang:
+        - en
+      separator: '[\s​\-_,:!=\[\]()"`/]+|\.(?!\d)|&[lg]t;|(?!\b)(?=[A-Z][a-z])'
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - attr_list
+  - md_in_html
+  - tables
+  - footnotes
+  - def_list
+  - abbr
+  - meta
+  - toc:
+      permalink: true
+      permalink_title: Anchor link to this section
+      toc_depth: 3
+
+nav:
+  - Overview: index.md
+  - Getting Started: getting-started.md
+  - Guides:
+      - Authentication: authentication.md
+      - Integration Flow: integration-flow.md
+      - Error Handling: error-handling.md
+      - Webhooks: webhooks.md
+      - Idempotency: idempotency.md
+      - Pagination & Filtering: pagination-filtering.md
+      - Rate Limiting: rate-limiting.md
+  - Core API:
+      - Authentication: api/auth.md
+      - Master Data: api/master-data.md
+      - Hotels: api/hotels.md
+      - Flights: api/flights.md
+      - Tickets: api/tickets.md
+      - Combos: api/combos.md
+      - Product Posts: api/product-posts.md
+      - Bookings: api/bookings.md
+      - Vouchers: api/vouchers.md
+      - Webhooks: api/webhooks.md
+  - Testing Guide: testing.md
+  - References & Standards: references.md
+  - Support: support.md
